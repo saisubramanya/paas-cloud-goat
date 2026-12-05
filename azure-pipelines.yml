@@ -1,113 +1,799 @@
 
+# ================================================================
+# AZURE DEVOPS CONSOLIDATED DEVSECOPS PIPELINE
+#
+# Execution order:
+# 1. TruffleHog
+# 2. Salesforce Code Analyzer v5
+# 3. OWASP Dependency-Check
+# 4. Trivy
+#
+# Execution: Linux Self-Hosted Agent
+# Branches: feature/*, bugfix/*, develop, main, release/*
+# ================================================================
 
 trigger:
+  batch: true
   branches:
     include:
       - main
       - develop
+      - feature/*
+      - bugfix/*
+      - release/*
 
-# For GitHub repositories, enable PR triggers here.
-# For Azure Repos, configure Build Validation under Branch Policies.
+# Azure Repos PR validation is configured through
+# Repos > Branches > Branch policies.
+pr: none
+
+schedules:
+  - cron: "0 1 * * 0"
+    displayName: Weekly Full Repository Security Scan
+    branches:
+      include:
+        - main
+    always: true
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: 'YOUR-EXISTING-SELF-HOSTED-POOL'
+  demands:
+    - Agent.OS -equals Linux
 
 variables:
-  TRUFFLEHOG_IMAGE: 'ghcr.io/trufflesecurity/trufflehog:latest'
+  SCAN_BASE_BRANCH: 'develop'
 
-steps:
+  SF_SEVERITY_THRESHOLD: 'High'
 
-# STEP 1: Checkout the complete Git history
-- checkout: self
-  clean: true
-  fetchDepth: 0
-  displayName: 'Checkout Repository with Full Git History'
+  DEPENDENCY_CHECK_FAIL_ON_CVSS: '7.0'
 
-# STEP 2: Prepare report directory
-- task: Bash@3
-  displayName: 'Prepare TruffleHog Scan'
-  inputs:
-    targetType: 'inline'
-    script: |
-      set -euo pipefail
+  TRIVY_SEVERITY: 'HIGH,CRITICAL'
 
-      echo "Checking Docker installation..."
-      docker version
+  TRUFFLEHOG_RESULTS: 'verified,unknown'
 
-      mkdir -p "$(Build.ArtifactStagingDirectory)/trufflehog"
+  REPORT_DIRECTORY: '$(Build.ArtifactStagingDirectory)/security-reports'
 
-      echo "Pulling TruffleHog image..."
-      docker pull "$(TRUFFLEHOG_IMAGE)"
+  FULL_SCAN_BRANCH: 'refs/heads/main'
 
-      echo "TruffleHog environment ready."
+  SYSTEM_DEBUG: 'false'
 
-# STEP 3: Run TruffleHog secret scanning
-- task: Bash@3
-  displayName: 'TruffleHog - Git Secret Detection'
-  inputs:
-    targetType: 'inline'
-    script: |
-      set -u
+jobs:
 
-      REPO_PATH="$(Build.SourcesDirectory)"
-      REPORT_DIR="$(Build.ArtifactStagingDirectory)/trufflehog"
-      REPORT="$REPORT_DIR/trufflehog-report.json"
-      LOG="$REPORT_DIR/trufflehog-scan.log"
+# ================================================================
+# JOB 1: CONSOLIDATED SECURITY SCANNING
+# ================================================================
 
-      echo "========================================"
-      echo "       TRUFFLEHOG SECRET SCANNING"
-      echo "========================================"
+- job: ConsolidatedSecurityScan
 
-      echo "Repository: $REPO_PATH"
-      echo "Scanning complete Git history..."
+  displayName: 'Consolidated DevSecOps Security Pipeline'
 
-      set +e
+  timeoutInMinutes: 120
 
-      docker run --rm \
-        -v "$REPO_PATH:/repo:ro" \
-        "$(TRUFFLEHOG_IMAGE)" \
-        --json \
-        --no-update \
-        --results=verified,unknown,unverified \
-        --fail \
-        git file:///repo \
-        > "$REPORT" 2> "$LOG"
+  steps:
 
-      SCAN_EXIT_CODE=$?
+    # ------------------------------------------------------------
+    # CHECKOUT
+    # ------------------------------------------------------------
 
-      set -e
+    - checkout: self
+      clean: true
+      fetchDepth: 0
+      fetchTags: true
+      persistCredentials: true
 
-      echo "========== SCAN LOG =========="
-      cat "$LOG" || true
+    # ------------------------------------------------------------
+    # EXECUTE FOUR SECURITY SCANNERS
+    # ------------------------------------------------------------
 
-      echo "========== SCAN SUMMARY =========="
+    - task: Bash@3
 
-      if [ -s "$REPORT" ]; then
-        echo "JSON report generated."
-        echo "Finding count:"
-        jq -s 'length' "$REPORT" || true
-      else
-        echo "No JSON findings report was generated."
-      fi
+      displayName: 'Execute TruffleHog, Salesforce, OWASP and Trivy'
 
-      if [ "$SCAN_EXIT_CODE" -eq 0 ]; then
-        echo "SUCCESS: No secrets detected."
-        exit 0
-      elif [ "$SCAN_EXIT_CODE" -eq 183 ]; then
-        echo "SECURITY FAILURE: TruffleHog detected secrets."
-        echo "Review the published security report."
-        exit 183
-      else
-        echo "ERROR: TruffleHog scan failed."
-        echo "Exit code: $SCAN_EXIT_CODE"
-        exit "$SCAN_EXIT_CODE"
-      fi
+      inputs:
+        targetType: inline
 
-# STEP 4: Publish reports, even if scanning fails
-- task: PublishBuildArtifacts@1
-  displayName: 'Publish TruffleHog Security Reports'
-  condition: always()
-  inputs:
-    PathtoPublish: '$(Build.ArtifactStagingDirectory)/trufflehog'
-    ArtifactName: 'TruffleHog-Secret-Scan-Reports'
-    publishLocation: 'Container'
+        workingDirectory: '$(Build.SourcesDirectory)'
+
+        script: |
+
+          #!/usr/bin/env bash
+
+          set -u
+
+          echo "================================================"
+          echo "CONSOLIDATED DEVSECOPS SECURITY SCAN"
+          echo "================================================"
+
+          REPORT_DIR="${BUILD_ARTIFACTSTAGINGDIRECTORY}/security-reports"
+
+          mkdir -p "$REPORT_DIR"
+
+          SUMMARY="$REPORT_DIR/security-summary.txt"
+
+          : > "$SUMMARY"
+
+          FAILED=0
+
+          record() {
+              echo "$1" | tee -a "$SUMMARY"
+          }
+
+          fail_gate() {
+              FAILED=1
+              record "FAILED: $1"
+              echo "##vso[task.logissue type=error]$1"
+          }
+
+          pass_gate() {
+              record "PASSED: $1"
+          }
+
+          # ------------------------------------------------------
+          # BRANCH IDENTIFICATION
+          # ------------------------------------------------------
+
+          BRANCH="${BUILD_SOURCEBRANCH:-unknown}"
+
+          PR_TARGET="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+
+          REASON="${BUILD_REASON:-Manual}"
+
+          echo "Source branch: $BRANCH"
+          echo "PR target: ${PR_TARGET:-Not a PR}"
+          echo "Build reason: $REASON"
+
+          FULL_SCAN=false
+
+          if [[ "$BRANCH" == "refs/heads/main" ]] ||
+             [[ "$BRANCH" == refs/heads/release/* ]] ||
+             [[ "$REASON" == "Schedule" ]]; then
+
+              FULL_SCAN=true
+
+          fi
+
+          BASE_COMMIT=""
+
+          TARGET_BRANCH=""
+
+          # ------------------------------------------------------
+          # DETERMINE BASE BRANCH
+          # ------------------------------------------------------
+
+          if [[ -n "$PR_TARGET" ]]; then
+
+              TARGET_BRANCH="${PR_TARGET#refs/heads/}"
+
+          else
+
+              CURRENT_BRANCH="${BRANCH#refs/heads/}"
+
+              case "$CURRENT_BRANCH" in
+
+                  develop)
+                      TARGET_BRANCH="main"
+                      ;;
+
+                  main)
+                      TARGET_BRANCH="main"
+                      ;;
+
+                  release/*)
+                      TARGET_BRANCH="main"
+                      ;;
+
+                  *)
+                      TARGET_BRANCH="${SCAN_BASE_BRANCH:-develop}"
+                      ;;
+
+              esac
+
+          fi
+
+          # ------------------------------------------------------
+          # GIT BASE RECOVERY
+          # ------------------------------------------------------
+
+          if [[ "$FULL_SCAN" != "true" ]]; then
+
+              echo "Target branch: $TARGET_BRANCH"
+
+              FETCH_OK=false
+
+              for ATTEMPT in 1 2 3; do
+
+                  echo "Git fetch attempt $ATTEMPT"
+
+                  if git fetch origin \
+                    "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"; then
+
+                      FETCH_OK=true
+                      break
+
+                  fi
+
+                  sleep 5
+
+              done
+
+              if [[ "$FETCH_OK" == "true" ]]; then
+
+                  BASE_COMMIT=$(git merge-base HEAD "refs/remotes/origin/${TARGET_BRANCH}" || true)
+
+              fi
+
+              if [[ -z "$BASE_COMMIT" ]]; then
+
+                  echo "WARNING: Cannot calculate Git merge base."
+                  echo "Falling back to FULL repository scanning."
+
+                  FULL_SCAN=true
+
+              fi
+
+          fi
+
+          if [[ "$FULL_SCAN" == "true" ]]; then
+
+              record "SCAN MODE: FULL REPOSITORY"
+
+          else
+
+              record "SCAN MODE: CHANGE-BASED"
+
+              record "BASE COMMIT: $BASE_COMMIT"
+
+          fi
+
+          # ------------------------------------------------------
+          # SELF-HEALTH CHECK
+          # ------------------------------------------------------
+
+          echo "Checking installed security tools..."
+
+          for TOOL in git jq python3 java npm; do
+
+              if command -v "$TOOL" >/dev/null 2>&1; then
+
+                  echo "AVAILABLE: $TOOL"
+
+              else
+
+                  fail_gate "Required runtime missing: $TOOL"
+
+              fi
+
+          done
+
+          for TOOL in trufflehog sf trivy; do
+
+              if command -v "$TOOL" >/dev/null 2>&1; then
+
+                  echo "AVAILABLE: $TOOL"
+
+              else
+
+                  fail_gate "Security scanner missing: $TOOL"
+
+              fi
+
+          done
+
+          # Dependency-Check executable discovery
+
+          DC_BIN=""
+
+          if command -v dependency-check.sh >/dev/null 2>&1; then
+
+              DC_BIN="$(command -v dependency-check.sh)"
+
+          elif command -v dependency-check >/dev/null 2>&1; then
+
+              DC_BIN="$(command -v dependency-check)"
+
+          elif [[ -n "${DEPENDENCY_CHECK_HOME:-}" ]] &&
+               [[ -x "${DEPENDENCY_CHECK_HOME}/bin/dependency-check.sh" ]]; then
+
+              DC_BIN="${DEPENDENCY_CHECK_HOME}/bin/dependency-check.sh"
+
+          fi
+
+          if [[ -n "$DC_BIN" ]]; then
+
+              echo "AVAILABLE: OWASP Dependency-Check: $DC_BIN"
+
+          else
+
+              fail_gate "OWASP Dependency-Check executable not found"
+
+          fi
+
+          # ------------------------------------------------------
+          # TOOL VERSIONS
+          # ------------------------------------------------------
+
+          echo "Checking scanner versions..."
+
+          trufflehog --version || true
+
+          sf --version || true
+
+          trivy --version || true
+
+          java -version 2>&1 || true
+
+          if [[ -n "$DC_BIN" ]]; then
+              "$DC_BIN" --version || true
+          fi
+
+          # ======================================================
+          # SCANNER 1: TRUFFLEHOG
+          # ======================================================
+
+          echo ""
+          echo "================================================"
+          echo "SCANNER 1: TRUFFLEHOG"
+          echo "================================================"
+
+          TH_RAW="$REPORT_DIR/trufflehog-internal.jsonl"
+
+          TH_ERROR="$REPORT_DIR/trufflehog-errors.log"
+
+          if command -v trufflehog >/dev/null 2>&1; then
+
+              TH_ARGS=(
+                --json
+                git
+                file://.
+                --branch HEAD
+                --results "$TRUFFLEHOG_RESULTS"
+                --fail
+                --fail-on-scan-errors
+              )
+
+              if [[ "$FULL_SCAN" != "true" ]] &&
+                 [[ -n "$BASE_COMMIT" ]]; then
+
+                  TH_ARGS+=(--since-commit "$BASE_COMMIT")
+
+              fi
+
+              TH_RC=0
+
+              trufflehog "${TH_ARGS[@]}" \
+                > "$TH_RAW" 2> "$TH_ERROR" || TH_RC=$?
+
+              # Retry a scan execution error once.
+              # Do not retry a confirmed finding (exit 183).
+
+              if [[ "$TH_RC" -ne 0 ]] &&
+                 [[ "$TH_RC" -ne 183 ]]; then
+
+                  echo "TruffleHog execution error. Retrying once..."
+
+                  sleep 5
+
+                  TH_RC=0
+
+                  trufflehog "${TH_ARGS[@]}" \
+                    > "$TH_RAW" 2> "$TH_ERROR" || TH_RC=$?
+
+              fi
+
+              TH_COUNT=0
+
+              if [[ -f "$TH_RAW" ]]; then
+
+                  TH_COUNT=$(python3 - "$TH_RAW" <<'PY'
+          import json
+          import sys
+
+          count = 0
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              for line in f:
+                  try:
+                      json.loads(line)
+                      count += 1
+                  except json.JSONDecodeError:
+                      pass
+
+          print(count)
+          PY
+          )
+
+              fi
+
+              record "TruffleHog findings: $TH_COUNT"
+
+              if [[ "$TH_RC" -eq 183 ]] ||
+                 [[ "$TH_COUNT" -gt 0 ]]; then
+
+                  fail_gate "TruffleHog detected secret findings"
+
+              elif [[ "$TH_RC" -ne 0 ]]; then
+
+                  fail_gate "TruffleHog execution failed: exit $TH_RC"
+
+              else
+
+                  pass_gate "TruffleHog"
+
+              fi
+
+              # Do not publish raw credential scan output.
+              # It can contain sensitive secret material.
+
+              rm -f "$TH_RAW"
+
+          else
+
+              fail_gate "TruffleHog unavailable"
+
+          fi
+
+          # ======================================================
+          # SCANNER 2: SALESFORCE CODE ANALYZER V5
+          # ======================================================
+
+          echo ""
+          echo "================================================"
+          echo "SCANNER 2: SALESFORCE CODE ANALYZER"
+          echo "================================================"
+
+          if command -v sf >/dev/null 2>&1; then
+
+              # Check and install the v5 plugin if required.
+
+              if ! sf code-analyzer run --help >/dev/null 2>&1; then
+
+                  echo "Installing Salesforce Code Analyzer v5..."
+
+                  PLUGIN_OK=false
+
+                  for ATTEMPT in 1 2 3; do
+
+                      if sf plugins install \
+                        @salesforce/plugin-code-analyzer; then
+
+                          PLUGIN_OK=true
+                          break
+
+                      fi
+
+                      sleep 5
+
+                  done
+
+                  if [[ "$PLUGIN_OK" != "true" ]]; then
+
+                      fail_gate "Salesforce Code Analyzer v5 plugin installation failed"
+
+                  fi
+
+              fi
+
+              SF_JSON="$REPORT_DIR/salesforce-code-analyzer.json"
+
+              SF_HTML="$REPORT_DIR/salesforce-code-analyzer.html"
+
+              SF_ARGS=(
+                code-analyzer
+                run
+                --workspace .
+                --severity-threshold "$SF_SEVERITY_THRESHOLD"
+                --output-file "$SF_JSON"
+                --output-file "$SF_HTML"
+              )
+
+              # Full scan on main, release and scheduled builds.
+
+              if [[ "$FULL_SCAN" != "true" ]] &&
+                 [[ -n "$BASE_COMMIT" ]]; then
+
+                  echo "Identifying Salesforce source files changed in Git..."
+
+                  mapfile -t CHANGED_FILES < <(
+                    git diff \
+                      --name-only \
+                      --diff-filter=ACMR \
+                      "$BASE_COMMIT" HEAD
+                  )
+
+                  SF_TARGETS=()
+
+                  for FILE in "${CHANGED_FILES[@]}"; do
+
+                      if [[ -f "$FILE" ]]; then
+
+                          case "$FILE" in
+
+                              *.cls|*.trigger|*.js|*.ts|*.html|*.css|*.cmp|*.page|*.component|*.app|*.flow-meta.xml)
+
+                                  SF_TARGETS+=("$FILE")
+                                  ;;
+
+                          esac
+
+                      fi
+
+                  done
+
+                  if [[ "${#SF_TARGETS[@]}" -eq 0 ]]; then
+
+                      echo "No changed Salesforce source files found."
+
+                      pass_gate "Salesforce Code Analyzer: no applicable changed files"
+
+                  else
+
+                      for FILE in "${SF_TARGETS[@]}"; do
+
+                          SF_ARGS+=(--target "$FILE")
+
+                      done
+
+                      SF_RC=0
+
+                      sf "${SF_ARGS[@]}" || SF_RC=$?
+
+                      if [[ "$SF_RC" -ne 0 ]]; then
+
+                          if [[ -s "$SF_JSON" ]]; then
+
+                              fail_gate "Salesforce Code Analyzer found blocking violations or reported a scan failure"
+
+                          else
+
+                              fail_gate "Salesforce Code Analyzer failed without producing a report"
+
+                          fi
+
+                      else
+
+                          pass_gate "Salesforce Code Analyzer"
+
+                      fi
+
+                  fi
+
+              else
+
+                  echo "Executing full Salesforce source scan..."
+
+                  SF_RC=0
+
+                  sf "${SF_ARGS[@]}" || SF_RC=$?
+
+                  if [[ "$SF_RC" -ne 0 ]]; then
+
+                      fail_gate "Full Salesforce Code Analyzer scan failed or exceeded severity threshold"
+
+                  else
+
+                      pass_gate "Full Salesforce Code Analyzer"
+
+                  fi
+
+              fi
+
+          else
+
+              fail_gate "Salesforce CLI unavailable"
+
+          fi
+
+          # ======================================================
+          # SCANNER 3: OWASP DEPENDENCY-CHECK
+          # ======================================================
+
+          echo ""
+          echo "================================================"
+          echo "SCANNER 3: OWASP DEPENDENCY-CHECK"
+          echo "================================================"
+
+          if [[ -n "$DC_BIN" ]]; then
+
+              DC_REPORT="$REPORT_DIR/owasp-dependency-check"
+
+              mkdir -p "$DC_REPORT"
+
+              DC_ARGS=(
+
+                --project "Azure-DevSecOps-$(Build.Repository.Name)"
+
+                --scan .
+
+                --exclude '**/.git/**'
+
+                --exclude '**/node_modules/**'
+
+                --exclude '**/.venv/**'
+
+                --exclude '**/venv/**'
+
+                --exclude '**/build/**'
+
+                --exclude '**/dist/**'
+
+                --format JSON
+
+                --format HTML
+
+                --out "$DC_REPORT"
+
+                --failOnCVSS "$DEPENDENCY_CHECK_FAIL_ON_CVSS"
+
+              )
+
+              # NVD API key is optional but recommended.
+              # Configure it as a secret pipeline variable.
+
+              if [[ -n "${NVD_API_KEY:-}" ]]; then
+
+                  DC_ARGS+=(--nvdApiKey "$NVD_API_KEY")
+
+              else
+
+                  echo "WARNING: NVD_API_KEY not configured."
+                  echo "NVD updates may be slower or rate-limited."
+
+              fi
+
+              echo "Running OWASP dependency analysis..."
+
+              DC_RC=0
+
+              "$DC_BIN" "${DC_ARGS[@]}" || DC_RC=$?
+
+              DC_JSON="$DC_REPORT/dependency-check-report.json"
+
+              if [[ -s "$DC_JSON" ]] &&
+                 python3 -m json.tool "$DC_JSON" >/dev/null 2>&1; then
+
+                  if [[ "$DC_RC" -ne 0 ]]; then
+
+                      fail_gate "OWASP Dependency-Check reported blocking vulnerabilities or an execution error"
+
+                  else
+
+                      pass_gate "OWASP Dependency-Check"
+
+                  fi
+
+              else
+
+                  fail_gate "OWASP Dependency-Check failed to produce a valid JSON report"
+
+              fi
+
+          else
+
+              fail_gate "OWASP Dependency-Check unavailable"
+
+          fi
+
+          # ======================================================
+          # SCANNER 4: TRIVY
+          # ======================================================
+
+          echo ""
+          echo "================================================"
+          echo "SCANNER 4: TRIVY"
+          echo "================================================"
+
+          if command -v trivy >/dev/null 2>&1; then
+
+              TRIVY_JSON="$REPORT_DIR/trivy-full.json"
+
+              echo "Scanning filesystem, dependencies and IaC..."
+
+              TRIVY_RC=0
+
+              trivy fs \
+                --scanners vuln,misconfig \
+                --severity "$TRIVY_SEVERITY" \
+                --exit-code 1 \
+                --format json \
+                --output "$TRIVY_JSON" \
+                --skip-dirs .git \
+                --skip-dirs node_modules \
+                --skip-dirs .venv \
+                --skip-dirs venv \
+                --skip-dirs build \
+                --skip-dirs dist \
+                . || TRIVY_RC=$?
+
+              if [[ -s "$TRIVY_JSON" ]] &&
+                 python3 -m json.tool "$TRIVY_JSON" >/dev/null 2>&1; then
+
+                  if [[ "$TRIVY_RC" -ne 0 ]]; then
+
+                      fail_gate "Trivy detected blocking findings or returned a scan failure"
+
+                  else
+
+                      pass_gate "Trivy"
+
+                  fi
+
+              else
+
+                  fail_gate "Trivy failed to produce a valid JSON report"
+
+              fi
+
+          else
+
+              fail_gate "Trivy unavailable"
+
+          fi
+
+          # ======================================================
+          # FINAL CONSOLIDATED SECURITY QUALITY GATE
+          # ======================================================
+
+          echo ""
+          echo "================================================"
+          echo "CONSOLIDATED SECURITY QUALITY GATE"
+          echo "================================================"
+
+          if [[ "$FAILED" -ne 0 ]]; then
+
+              record "FINAL RESULT: FAILED"
+
+              echo "##vso[task.logissue type=error]DevSecOps quality gate failed."
+
+              exit 1
+
+          else
+
+              record "FINAL RESULT: PASSED"
+
+              echo "All four security scanning stages completed successfully."
+
+              exit 0
+
+          fi
+
+      env:
+
+        BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+
+        BUILD_REASON: $(Build.Reason)
+
+        BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
+
+        BUILD_ARTIFACTSTAGINGDIRECTORY: $(Build.ArtifactStagingDirectory)
+
+        SYSTEM_PULLREQUEST_TARGETBRANCH: $(System.PullRequest.TargetBranch)
+
+        SCAN_BASE_BRANCH: $(SCAN_BASE_BRANCH)
+
+        SF_SEVERITY_THRESHOLD: $(SF_SEVERITY_THRESHOLD)
+
+        DEPENDENCY_CHECK_FAIL_ON_CVSS: $(DEPENDENCY_CHECK_FAIL_ON_CVSS)
+
+        TRIVY_SEVERITY: $(TRIVY_SEVERITY)
+
+        TRUFFLEHOG_RESULTS: $(TRUFFLEHOG_RESULTS)
+
+        NVD_API_KEY: $(NVD_API_KEY)
+
+
+    # ------------------------------------------------------------
+    # PUBLISH CONSOLIDATED SECURITY REPORTS
+    # ------------------------------------------------------------
+
+    - task: PublishPipelineArtifact@1
+
+      displayName: 'Publish Consolidated Security Reports'
+
+      condition: always()
+
+      inputs:
+
+        targetPath: '$(Build.ArtifactStagingDirectory)/security-reports'
+
+        artifact: 'Consolidated-DevSecOps-Security-Reports'
+
+        publishLocation: pipeline
