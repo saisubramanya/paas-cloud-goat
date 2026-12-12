@@ -1,0 +1,50 @@
+trigger:
+- main # Change to your target branch or 'none' for manual runs
+
+pool:
+  name: 'default'
+  demands:
+  - Agent.OS -equals Windows_NT
+  - Trivy_Path # Remove this line if you didn't add the user capability on the agent
+
+variables:
+  # Automatically uses the agent's Trivy_Path capability if set, otherwise defaults to C:\Trivy\trivy.exe
+  trivyExe: $[coalesce(variables['Trivy_Path'], 'C:\Trivy\trivy.exe')]
+
+steps:
+- checkout: self
+  displayName: 'Checkout Repository'
+
+- script: |
+    echo Creating report directory...
+    if not exist "$(Build.ArtifactStagingDirectory)\trivy-reports" mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports"
+
+    echo Locating Trivy executable on agent...
+    set "TRIVY_BIN=$(trivyExe)"
+    if not exist "%TRIVY_BIN%" (
+      for /f "delims=" %%i in ('where trivy.exe 2^>nul') do set "TRIVY_BIN=%%i"
+    )
+
+    if not exist "%TRIVY_BIN%" (
+      echo ##[error]trivy.exe was not found at $(trivyExe) or in System PATH.
+      exit /b 1
+    )
+
+    echo Found Trivy at: %TRIVY_BIN%
+    "%TRIVY_BIN%" --version
+
+    echo Running Trivy Filesystem Scan (JSON Report)...
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
+
+    echo Running Trivy Filesystem Scan (Console Summary)...
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format table
+  displayName: 'Run Trivy Security Scan'
+  continueOnError: true # Change to 'false' to fail the build when HIGH/CRITICAL issues are found
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Trivy Scan Report'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\trivy-reports'
+    ArtifactName: 'TrivySecurityReport'
+    publishLocation: 'Container'
