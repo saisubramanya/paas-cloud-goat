@@ -1,0 +1,86 @@
+trigger:
+- main # Change to your target branch or 'none' for manual runs
+
+pool:
+  name: 'default'
+  demands:
+  - Agent.OS -equals Windows_NT
+  - Trivy_Path # Remove if you didn't add this user capability on the agent
+  - Gitleaks_Path # Remove if you didn't add this user capability on the agent
+
+variables:
+  trivyExe: $[coalesce(variables['Trivy_Path'], 'C:\Trivy\trivy.exe')]
+  gitleaksExe: $[coalesce(variables['Gitleaks_Path'], 'C:\gitleaks_8.30.1\gitleaks.exe')]
+
+steps:
+- checkout: self
+  fetchDepth: 0 # Full git history so Gitleaks can scan past commits for leaked secrets
+  displayName: 'Checkout Repository'
+
+# --- STEP 1: TRIVY SCAN (INTACT) ---
+- script: |
+    echo Creating Trivy report directory...
+    if not exist "$(Build.ArtifactStagingDirectory)\trivy-reports" mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports"
+
+    echo Locating Trivy executable on agent...
+    set "TRIVY_BIN=$(trivyExe)"
+    if not exist "%TRIVY_BIN%" (
+      for /f "delims=" %%i in ('where trivy.exe 2^>nul') do set "TRIVY_BIN=%%i"
+    )
+
+    if not exist "%TRIVY_BIN%" (
+      echo ##[error]trivy.exe was not found at $(trivyExe) or in System PATH.
+      exit /b 1
+    )
+
+    echo Found Trivy at: %TRIVY_BIN%
+    "%TRIVY_BIN%" --version
+
+    echo Running Trivy Filesystem Scan (JSON Report)...
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
+
+    echo Running Trivy Filesystem Scan (Console Summary)...
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format table
+  displayName: 'Run Trivy Security Scan'
+  continueOnError: true
+
+# --- STEP 2: GITLEAKS SECRET SCAN ---
+- script: |
+    echo Creating Gitleaks report directory...
+    if not exist "$(Build.ArtifactStagingDirectory)\gitleaks-reports" mkdir "$(Build.ArtifactStagingDirectory)\gitleaks-reports"
+
+    echo Locating Gitleaks executable on agent...
+    set "GITLEAKS_BIN=$(gitleaksExe)"
+    if not exist "%GITLEAKS_BIN%" (
+      for /f "delims=" %%i in ('where gitleaks.exe 2^>nul') do set "GITLEAKS_BIN=%%i"
+    )
+
+    if not exist "%GITLEAKS_BIN%" (
+      echo ##[error]gitleaks.exe was not found at $(gitleaksExe) or in System PATH.
+      exit /b 1
+    )
+
+    echo Found Gitleaks at: %GITLEAKS_BIN%
+    "%GITLEAKS_BIN%" version
+
+    echo Running Gitleaks Secret Scan...
+    "%GITLEAKS_BIN%" detect --source="." --report-format="json" --report-path="$(Build.ArtifactStagingDirectory)\gitleaks-reports\gitleaks-results.json" --verbose
+  displayName: 'Run Gitleaks Secret Scan'
+  continueOnError: true # Change to 'false' to fail the pipeline if secrets are detected
+
+# --- STEP 3: PUBLISH BOTH REPORTS ---
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Trivy Scan Report'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\trivy-reports'
+    ArtifactName: 'TrivySecurityReport'
+    publishLocation: 'Container'
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Gitleaks Scan Report'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\gitleaks-reports'
+    ArtifactName: 'GitleaksSecurityReport'
+    publishLocation: 'Container'
