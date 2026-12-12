@@ -6,7 +6,7 @@ trigger:
       - feature/*
 
 pool:
-  name: 'LAPTOP-HM0DCGQ2'
+  name: 'Default'
 
 steps:
   - script: |
