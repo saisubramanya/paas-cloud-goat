@@ -1,35 +1,22 @@
-trigger:
-- main # Change to your target branch or 'none' for manual runs
+trigger: none # Set triggers based on your workflow needs
 
 pool:
-  name: 'default' # Targets your self-hosted Windows agent pool
+  name: 'default' # Routes the job to your self-hosted Windows agent pool
 
 steps:
 - checkout: self
-  displayName: 'Checkout Repository'
+  fetchDepth: 0 # Disables shallow fetch so TruffleHog can scan the entire git commit history
+  displayName: 'Fetch Complete Repository History'
 
 - powershell: |
-    Write-Host "Running Trivy Filesystem & Vulnerability Scan..."
-    
-    # Create a directory for the report
-    $reportDir = "$(Build.ArtifactStagingDirectory)\trivy-reports"
-    New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+    Write-Host "Starting filesystem vulnerability scan..."
+    # Scan the repository directory for vulnerabilities and misconfigurations
+    trivy fs . --severity HIGH,CRITICAL
+  displayName: 'Run Trivy Vulnerability Scan'
+  continueOnError: true # Prevents pipeline blockage if low-severity issues are captured
 
-    # Run Trivy scan: outputs a readable table to the console AND saves a JSON report
-    C:\SecurityTools\trivy.exe fs . `
-      --severity HIGH,CRITICAL `
-      --format json `
-      --output "$reportDir\trivy-results.json"
-
-    # Optional: Print a clean summary table directly in the Azure DevOps pipeline logs
-    C:\SecurityTools\trivy.exe fs . --severity HIGH,CRITICAL --format table
-  displayName: 'Run Trivy Security Scan'
-  continueOnError: true # Set to 'false' if you want critical vulnerabilities to fail the build
-
-- task: PublishBuildArtifacts@1
-  displayName: 'Publish Trivy Scan Report'
-  condition: always() # Ensures the report is uploaded even if the scan fails the build
-  inputs:
-    PathtoPublish: '$(Build.ArtifactStagingDirectory)\trivy-reports'
-    ArtifactName: 'TrivySecurityReport'
-    publishLocation: 'Container'
+- powershell: |
+    Write-Host "Starting credential leak scan..."
+    # Verify local code repository against historical credential leaks
+    trufflehog git file://. --fail
+  displayName: 'Run TruffleHog Credential Scan'
