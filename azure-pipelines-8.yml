@@ -1,5 +1,5 @@
 trigger:
-- main
+- main # Update to your branch name or set to 'none' for manual runs
 
 pool:
   name: 'default'
@@ -9,11 +9,22 @@ steps:
   displayName: 'Checkout Repository'
 
 - script: |
-    mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports" 2>nul
-    C:\SecurityTools\trivy.exe fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
-    C:\SecurityTools\trivy.exe fs . --severity HIGH,CRITICAL --format table
+    echo Creating report directory...
+    if not exist "$(Build.ArtifactStagingDirectory)\trivy-reports" mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports"
+
+    echo Verifying Trivy binary...
+    if not exist "C:\Trivy\trivy.exe" (
+      echo ##[error]trivy.exe not found at C:\Trivy\trivy.exe
+      exit /b 1
+    )
+
+    echo Running Trivy Filesystem Scan (JSON Report)...
+    C:\Trivy\trivy.exe fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
+
+    echo Running Trivy Filesystem Scan (Console Summary)...
+    C:\Trivy\trivy.exe fs . --severity HIGH,CRITICAL --format table
   displayName: 'Run Trivy Security Scan'
-  continueOnError: true
+  continueOnError: true # Change to 'false' if you want vulnerabilities to fail the pipeline
 
 - task: PublishBuildArtifacts@1
   displayName: 'Publish Trivy Scan Report'
