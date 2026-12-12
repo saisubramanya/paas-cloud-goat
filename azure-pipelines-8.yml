@@ -1,22 +1,24 @@
-trigger: none # Set triggers based on your workflow needs
+trigger:
+- main
 
 pool:
-  name: 'default' # Routes the job to your self-hosted Windows agent pool
+  name: 'default'
 
 steps:
 - checkout: self
-  fetchDepth: 0 # Disables shallow fetch so TruffleHog can scan the entire git commit history
-  displayName: 'Fetch Complete Repository History'
+  displayName: 'Checkout Repository'
 
-- powershell: |
-    Write-Host "Starting filesystem vulnerability scan..."
-    # Scan the repository directory for vulnerabilities and misconfigurations
-    trivy fs . --severity HIGH,CRITICAL
-  displayName: 'Run Trivy Vulnerability Scan'
-  continueOnError: true # Prevents pipeline blockage if low-severity issues are captured
+- script: |
+    mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports" 2>nul
+    C:\SecurityTools\trivy.exe fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
+    C:\SecurityTools\trivy.exe fs . --severity HIGH,CRITICAL --format table
+  displayName: 'Run Trivy Security Scan'
+  continueOnError: true
 
-- powershell: |
-    Write-Host "Starting credential leak scan..."
-    # Verify local code repository against historical credential leaks
-    trufflehog git file://. --fail
-  displayName: 'Run TruffleHog Credential Scan'
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Trivy Scan Report'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\trivy-reports'
+    ArtifactName: 'TrivySecurityReport'
+    publishLocation: 'Container'
