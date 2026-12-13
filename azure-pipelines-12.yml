@@ -1,0 +1,146 @@
+trigger:
+- main # Change to your target branch or 'none' for manual runs
+
+pool:
+  name: 'default'
+  demands:
+  - Agent.OS -equals Windows_NT
+  - Trivy_Path # Remove if you did not add Trivy_Path in Agent Capabilities
+  - Gitleaks_Path # Remove if you did not add Gitleaks_Path in Agent Capabilities
+
+variables:
+  trivyExe: $[coalesce(variables['Trivy_Path'], 'C:\Trivy\trivy.exe')]
+  gitleaksExe: $[coalesce(variables['Gitleaks_Path'], 'C:\gitleaks_8.30.1\gitleaks.exe')]
+  # Local folder on your Windows agent machine where PDFs will also be saved automatically
+  localPdfDir: 'C:\SecurityReports\Build_$(Build.BuildId)'
+
+steps:
+- checkout: self
+  fetchDepth: 0 # Fetches full git history so Gitleaks can scan past commits
+  displayName: 'Checkout Repository'
+
+# ==========================================
+# STEP 1: RUN TRIVY & DISPLAY REPORT IN LOGS
+# ==========================================
+- script: |
+    if not exist "$(Build.ArtifactStagingDirectory)\trivy-reports" mkdir "$(Build.ArtifactStagingDirectory)\trivy-reports"
+
+    set "TRIVY_BIN=$(trivyExe)"
+    if not exist "%TRIVY_BIN%" (
+      for /f "delims=" %%i in ('where trivy.exe 2^>nul') do set "TRIVY_BIN=%%i"
+    )
+    if not exist "%TRIVY_BIN%" (
+      echo ##[error]trivy.exe not found at $(trivyExe)
+      exit /b 1
+    )
+
+    echo ========================================================
+    echo               TRIVY VULNERABILITY REPORT
+    echo ========================================================
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format table --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-report.txt"
+    type "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-report.txt"
+
+    REM Also generate JSON report for auditing
+    "%TRIVY_BIN%" fs . --severity HIGH,CRITICAL --format json --output "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-results.json"
+  displayName: 'Run & Display Trivy Security Report'
+  continueOnError: true
+
+# ==========================================
+# STEP 2: RUN GITLEAKS & DISPLAY REPORT IN LOGS
+# ==========================================
+- script: |
+    if not exist "$(Build.ArtifactStagingDirectory)\gitleaks-reports" mkdir "$(Build.ArtifactStagingDirectory)\gitleaks-reports"
+
+    set "GITLEAKS_BIN=$(gitleaksExe)"
+    if not exist "%GITLEAKS_BIN%" (
+      for /f "delims=" %%i in ('where gitleaks.exe 2^>nul') do set "GITLEAKS_BIN=%%i"
+    )
+    if not exist "%GITLEAKS_BIN%" (
+      echo ##[error]gitleaks.exe not found at $(gitleaksExe)
+      exit /b 1
+    )
+
+    echo ========================================================
+    echo                 GITLEAKS SECRET REPORT
+    echo ========================================================
+    "%GITLEAKS_BIN%" detect --source="." --report-format="json" --report-path="$(Build.ArtifactStagingDirectory)\gitleaks-reports\gitleaks-results.json" --verbose > "$(Build.ArtifactStagingDirectory)\gitleaks-reports\gitleaks-report.txt" 2>&1
+    type "$(Build.ArtifactStagingDirectory)\gitleaks-reports\gitleaks-report.txt"
+  displayName: 'Run & Display Gitleaks Secret Report'
+  continueOnError: true
+
+# ==========================================
+# STEP 3: CONVERT BOTH REPORTS TO PDF
+# ==========================================
+- script: |
+    if not exist "$(Build.ArtifactStagingDirectory)\pdf-reports" mkdir "$(Build.ArtifactStagingDirectory)\pdf-reports"
+    if not exist "$(localPdfDir)" mkdir "$(localPdfDir)"
+
+    set "TRIVY_HTML=$(Build.ArtifactStagingDirectory)\pdf-reports\trivy.html"
+    set "GITLEAKS_HTML=$(Build.ArtifactStagingDirectory)\pdf-reports\gitleaks.html"
+    set "TRIVY_PDF=$(Build.ArtifactStagingDirectory)\pdf-reports\Trivy_Report_Build_$(Build.BuildId).pdf"
+    set "GITLEAKS_PDF=$(Build.ArtifactStagingDirectory)\pdf-reports\Gitleaks_Report_Build_$(Build.BuildId).pdf"
+
+    REM Wrap Trivy text report in clean print-ready HTML
+    (
+      echo ^<!DOCTYPE html^>^<html^>^<head^>^<style^>body{font-family:Consolas,monospace;font-size:11px;padding:20px;}h2{font-family:Arial,sans-serif;color:#1b4f72;}pre{white-space:pre-wrap;word-wrap:break-word;background:#f8f9f9;padding:12px;border:1px solid #d5dbdb;}^</style^>^</head^>^<body^>
+      echo ^<h2^>Trivy Security Scan Report - Build $(Build.BuildId) ^($(Build.Repository.Name^)^)^</h2^>^<pre^>
+      type "$(Build.ArtifactStagingDirectory)\trivy-reports\trivy-report.txt"
+      echo ^</pre^>^</body^>^</html^>
+    ) > "%TRIVY_HTML%"
+
+    REM Wrap Gitleaks text report in clean print-ready HTML
+    (
+      echo ^<!DOCTYPE html^>^<html^>^<head^>^<style^>body{font-family:Consolas,monospace;font-size:11px;padding:20px;}h2{font-family:Arial,sans-serif;color:#78281f;}pre{white-space:pre-wrap;word-wrap:break-word;background:#f8f9f9;padding:12px;border:1px solid #d5dbdb;}^</style^>^</head^>^<body^>
+      echo ^<h2^>Gitleaks Secret Scan Report - Build $(Build.BuildId) ^($(Build.Repository.Name^)^)^</h2^>^<pre^>
+      type "$(Build.ArtifactStagingDirectory)\gitleaks-reports\gitleaks-report.txt"
+      echo ^</pre^>^</body^>^</html^>
+    ) > "%GITLEAKS_HTML%"
+
+    REM Locate Microsoft Edge on Windows
+    set "EDGE_BIN=C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    if not exist "%EDGE_BIN%" set "EDGE_BIN=C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+
+    if exist "%EDGE_BIN%" (
+      echo Generating PDF reports using headless Microsoft Edge...
+      "%EDGE_BIN%" --headless --disable-gpu --no-pdf-header-footer --user-data-dir="%TEMP%\edge-pdf-profile" --print-to-pdf="%TRIVY_PDF%" "file:///%TRIVY_HTML:\=/%"
+      "%EDGE_BIN%" --headless --disable-gpu --no-pdf-header-footer --user-data-dir="%TEMP%\edge-pdf-profile" --print-to-pdf="%GITLEAKS_PDF%" "file:///%GITLEAKS_HTML:\=/%"
+
+      REM Copy PDFs directly to the local Windows machine folder
+      copy /Y "%TRIVY_PDF%" "$(localPdfDir)\"
+      copy /Y "%GITLEAKS_PDF%" "$(localPdfDir)\"
+      echo PDF reports saved locally to: $(localPdfDir)
+    ) else (
+      echo ##[warning]Microsoft Edge was not found. HTML and JSON reports are still generated.
+    )
+
+    REM Clean up temporary HTML files so only PDFs are in pdf-reports
+    del /Q "%TRIVY_HTML%" "%GITLEAKS_HTML%" 2>nul
+  displayName: 'Generate PDF Reports & Save Locally'
+  condition: succeededOrFailed()
+
+# ==========================================
+# STEP 4: PUBLISH ARTIFACTS FOR BROWSER DOWNLOAD
+# ==========================================
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish PDF Security Reports'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\pdf-reports'
+    ArtifactName: 'SecurityReports_PDF'
+    publishLocation: 'Container'
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Raw JSON Reports'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\trivy-reports'
+    ArtifactName: 'TrivyRawReport'
+    publishLocation: 'Container'
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish Raw Gitleaks Report'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\gitleaks-reports'
+    ArtifactName: 'GitleaksRawReport'
+    publishLocation: 'Container'
